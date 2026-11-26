@@ -42,6 +42,8 @@ def _relaunch_in_venv() -> None:
     エクスプローラーからのダブルクリック起動ではファイル関連付けのPythonが使われ、
     依存パッケージが無くて即終了してしまうため、ここでvenvに付け替える。
     """
+    if getattr(sys, "frozen", False):
+        return
     if os.environ.get(_BOOTSTRAP_FLAG):
         return
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -98,17 +100,22 @@ _DEFAULT_RETRO_PRESETS: dict[str, dict[str, int]] = {
 
 
 def _load_config() -> dict:
-    """プロジェクト直下の config.json を読み込む。存在しなくても空dictを返す。"""
-    config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
-    if not os.path.exists(config_path):
-        return {}
-    try:
-        # utf-8-sig で BOM 付きファイルにも対応
-        with open(config_path, "r", encoding="utf-8-sig") as f:
-            return json.load(f)
-    except Exception as e:
-        print(f"警告: config.json の読み込みに失敗しました: {e}", file=sys.stderr)
-        return {}
+    """実行ファイル( exe横優先 )またはスクリプト直下の config.json を読み込む。存在しなくても空dictを返す。"""
+    if getattr(sys, "frozen", False):
+        base_dirs = [os.path.dirname(sys.executable), os.path.dirname(os.path.abspath(__file__))]
+    else:
+        base_dirs = [os.path.dirname(os.path.abspath(__file__))]
+    for config_path in (os.path.join(d, "config.json") for d in base_dirs):
+        if not os.path.exists(config_path):
+            continue
+        try:
+            # utf-8-sig で BOM 付きファイルにも対応
+            with open(config_path, "r", encoding="utf-8-sig") as f:
+                return json.load(f)
+        except Exception as e:
+            print(f"警告: config.json の読み込みに失敗しました: {e}", file=sys.stderr)
+            return {}
+    return {}
 
 
 def _validate_preset(name: str, params: object) -> bool:

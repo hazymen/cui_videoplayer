@@ -11,3 +11,9 @@ __pycache__/
 
 Thumbs.db
 .DS_Store
+
+build/
+dist/
+*.spec
+
+RELEASE_NOTES.md
