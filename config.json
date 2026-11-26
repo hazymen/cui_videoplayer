@@ -1,0 +1,9 @@
+﻿{
+    "default_retro_audio": "famicom",
+    "retro_presets": {
+        "none": {"sample_rate": 48000, "channels": 2, "bits": 16},
+        "ps2": {"sample_rate": 48000, "channels": 2, "bits": 16},
+        "ps1": {"sample_rate": 22050, "channels": 2, "bits": 16},
+        "famicom": {"sample_rate": 8000, "channels": 1, "bits": 8}
+    }
+}
