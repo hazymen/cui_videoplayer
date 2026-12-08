@@ -110,6 +110,7 @@ NUM_COLORS = len(PALETTE_RGB)
 _GRAY_SUPPRESS_CHROM = 8.0
 _GRAY_SUPPRESS_CHROM_DARK = 5.5  # 暗い色(L*≈0)での閾値
 _GRAY_SUPPRESS_DARK_L = 150.0  # このuint8 Lab L以上は通常閾値
+_GRAY_SUPPRESS_L_MIN = 64.0  # uint8 Lab Lがこれ以下(≈L*25)の色は黒・灰色を許可
 
 
 def _gray_suppress_threshold(lab_l: np.ndarray) -> np.ndarray:
@@ -158,6 +159,10 @@ def _apply_gray_suppression(
         return dist
     chrom = np.hypot(lab[..., 1], lab[..., 2])
     suppress = chrom > _gray_suppress_threshold(lab[..., 0])
+    # ごく暗い色(L<25)は抑制の対象外: 輪郭の統一暗色(26,20,28)のような
+    # ほぼ黒の色はわずかなchromaで抑制に掛かり、中間の茶色に押し上げ
+    # られていた(輪郭が全体で茶色く濁る原因)。ごく暗い色は黒へ落とす
+    suppress &= lab[..., 0] > _GRAY_SUPPRESS_L_MIN
     if not np.any(suppress):
         return dist
     dist[..., gray_mask] = np.where(

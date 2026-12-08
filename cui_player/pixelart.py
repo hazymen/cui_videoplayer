@@ -57,21 +57,30 @@ OUTLINE_RGB = np.array([26, 20, 28], dtype=np.uint8)
 # --- 構造定数(パラメータ化しない固定値) ---
 _MEDIAN_K = 3          # 降噪メディアンフィルタのカーネル(圧縮ノイズ除去)
 _KMEANS_ITERS = 2      # 色クラスタリングのLloyd反復回数(決定論的)
-_MERGE_PASSES = 4      # 隣接類似色統合の最大パス数
+_MERGE_PASSES = 3      # 隣接類似色統合の最大パス数
 _DARK_STRUCT_L = 115.0   # これ未満の輝度(u8グレー)の小領域は輪郭構造扱い
 _DARK_STRUCT_MAX = 14.0  # 輪郭構造扱いする小領域の最大面積(px)
 _CUT_COOLDOWN = 8      # カット判定後、最低このフレーム数は再判定しない
-_MOTION_DIFF = 2.0     # 動き判定の平滑化輝度差閾値(u8グレー)
-_NOVEL_TOL = 28.0      # パレットのどの色からもこれより遠い色は「新規色」
-_NOVEL_MIN_DIST = 24.0  # 吸収する新規色と既存パレットの最小距離(u8 Lab)
-_NOVEL_MIN_AREA = 8    # 新規色として吸収する最小画素数
+_MOTION_ACC_DECAY = 0.70  # 動き蓄積の減衰率(スローパンの小さな変化を積算する)
+_MOTION_ACC_MAX = 3.0  # 動き蓄積がこれを超えた画素は「動いている」扱い
+_NOVEL_TOL = 36.0      # パレットのどの色からもこれより遠い色は「新規色」
+_NOVEL_MIN_DIST = 36.0  # 吸収する新規色と既存パレットの最小距離(u8 Lab)。
+                        # パレット内の選抜間隔(16〜32)より大きくし、近似色の
+                        # 取り込みで割当てが揺れるのを防ぐ
+_NOVEL_MIN_AREA = 24   # 新規色として吸収する最小画素数(散発的な変化を吸収しない)
+_NOVEL_MIN_CC = 12     # 吸収する新規色の最大連結成分の最小面積(斑を吸収しない)
 # 輪郭の「線画の証拠」: 片方の領域が十分暗く(暗い塗り=線画の代用)、
 # もう片方が十分明るい場所は境界線を引く
-_LINE_DARK_L = 100.0   # 暗側の領域輝度がこれ未満なら線画ありとみなす
+_LINE_DARK_L = 120.0   # 暗側の領域輝度がこれ未満なら線画ありとみなす
 _LINE_MID_L = 90.0     # 明側の領域輝度がこれ超える必要がある
 _LINE_MIN_DL = 30.0    # 領域間の輝度差がこれ未満なら陰影の段差として線を引かない
 _PAIRLINE_DL = 10.0    # 境界帯の平均輝度が両側の塗りの中央値よりこれ以上暗ければ線画
-_DIP_DL = 15.0         # 境界画素が自分の領域の中央値輝度よりこれ以上暗ければ線画の名残
+_DIP_DL = 12.0         # 境界画素が自分の領域の中央値輝度よりこれ以上暗ければ線画の名残
+_LINE_DIP_DL = 12.0    # 領域内の線画: 局所平均よりこれ以上暗い画素
+_LINE_THIN_RUN = 2.0   # 領域内の線画: 水平/垂直の連続暗ランの短い方がこれ以下=細い線
+_GLOBAL_MOVE = 0.15    # カメラのグローバル移動とみなすフェーズ相関の閾値(px)
+_CUT_TV_RGB = 0.5      # 色ヒストグラム全変動のカット閾値(明度が似たカット対策)
+_STICKY_TOL = 30.0     # 領域のスティッキー割当: 前フレーム色とこれ以内なら維持(RGB)
 _STRUCT_CONTRAST = 20.0  # 構造とする成分は周囲の成分よりこれ以上暗い必要がある
 # 陰影(影・ハイライト)の領域内輝度分布の閾値
 _SHADE_STD_MIN = 12.0    # 領域内輝度のstdがこれ未満なら平坦=陰影を付けない
@@ -90,6 +99,26 @@ def _rgb_to_gray(rgb: np.ndarray) -> np.ndarray:
     g = rgb[..., 1].astype(np.float32)
     b = rgb[..., 2].astype(np.float32)
     return r * 0.299 + g * 0.587 + b * 0.114
+
+
+def _shift(m: np.ndarray, dy: int, dx: int) -> np.ndarray:
+    """マスクを(dy,dx)だけ平行移動する(境界外は0)。"""
+    out = np.zeros_like(m)
+    h, w = m.shape
+    ys0, ys1 = max(0, dy), min(h, h + dy)
+    xs0, xs1 = max(0, dx), min(w, w + dx)
+    out[ys0:ys1, xs0:xs1] = m[ys0 - dy : ys1 - dy, xs0 - dx : xs1 - dx]
+    return out
+
+
+def _side_run(dark: np.ndarray, dy: int, dx: int, maxlen: int = 5) -> np.ndarray:
+    """各画素から(dy,dx)方向に連続する暗画素の数を数える。"""
+    run = np.zeros(dark.shape, dtype=np.int16)
+    cur = dark.copy()
+    for k in range(1, maxlen + 1):
+        cur = cur & _shift(dark, dy * k, dx * k)
+        run += cur
+    return run
 
 
 def _shift_hue_toward(h: np.ndarray, target: float, rate: float) -> np.ndarray:
@@ -150,9 +179,13 @@ class PixelArtProcessor:
         self._novel_cnt: np.ndarray | None = None  # 新規色の連続出現回数
         self._pal_rgb: np.ndarray | None = None  # シーンパレット(RGB float)
         self._pal_lab: np.ndarray | None = None  # 同 Lab(u8スケール)
-        self._pal_use: np.ndarray | None = None  # 各パレット色の使用画素数
+        self._pal_use: np.ndarray | None = None  # 各パレット色の使用数(EMA)
+        self._prev_labels: np.ndarray | None = None  # 前フレームの領域ラベル
+        self._prev_final: np.ndarray | None = None  # 前フレームの領域別最終色
         self._since_cut = _CUT_COOLDOWN  # シーク直後は即座にカット判定してよい
         self._frame = 0
+        self._acc: np.ndarray | None = None  # 動き蓄積(スローパン検出用)
+        self._win: np.ndarray | None = None  # phaseCorrelate用の窓(形状キャッシュ)
         # ※ _shape は reset で消さない(解像度変更時のみ process 側で作り直す)
 
     # ------------------------------------------------------------------
@@ -172,25 +205,36 @@ class PixelArtProcessor:
         # ① 分析の前処理: 圧縮ノイズを落とした画像を全判定に使う
         med = cv2.medianBlur(rgb_u8, _MEDIAN_K)
         gray = _rgb_to_gray(med)
+        # 陰影判定用の平滑輝度(影・ハイライトマスクの閾値ジッタを抑える)
+        gray_smooth = cv2.blur(gray, (3, 3))
 
         # --- 動きマスクとカット判定 ---
         motion = self._motion_mask(gray)
         hist = np.histogram(gray, bins=32, range=(0.0, 256.0))[0].astype(np.float64)
         hist /= max(1.0, float(hist.sum()))
-        scene_cut = self._detect_cut(hist)
+        # 色ヒストグラム(4bit/channel): 明度が似た別シーンのカットを拾う
+        med_flat = med.reshape(-1, 3).astype(np.int32)
+        key_c = (med_flat[:, 0] >> 4) * 256 + (med_flat[:, 1] >> 4) * 16 + (
+            med_flat[:, 2] >> 4
+        )
+        hist_c = np.bincount(key_c, minlength=4096).astype(np.float64)
+        hist_c /= max(1.0, float(hist_c.sum()))
+        scene_cut = self._detect_cut(hist, hist_c)
         self._frame += 1
 
         # --- ② 領域分割(素材領域) ---
         labels, region_l, rmed, region_n, struct_mask = self._segment(med, gray, h, w)
 
         # --- ③ 塗り決定(代表色ベタ塗り+陰影) ---
-        out = self._paint(med, gray, labels, region_l, region_n, struct_mask)
+        out, base_u8 = self._paint(
+            med, gray_smooth, labels, region_l, region_n, struct_mask
+        )
 
         # --- ④ 輪郭描画 ---
         out = self._outline(out, labels, region_l, rmed, region_n, struct_mask, gray)
 
-        # --- ⑤ シーンパレット割当 ---
-        out = self._apply_palette(out, scene_cut)
+        # --- ⑤ シーンパレット割当(領域単位のスティッキー割当を含む) ---
+        out = self._apply_palette(out, scene_cut, labels, base_u8)
 
         # --- ⑥ 時間安定化: 静止画素は前フレーム出力をビット一致で再利用 ---
         if (
@@ -230,21 +274,58 @@ class PixelArtProcessor:
     # ------------------------------------------------------------------
 
     def _motion_mask(self, gray: np.ndarray) -> np.ndarray:
-        """前フレームとの輝度差から動きマスク(動いている=True)を作る。"""
+        """前フレームとの輝度差から動きマスク(動いている=True)を作る。
+
+        単フレームの差分が閾値未満でも、変化が続けば蓄積(acc)が成長して
+        「動きあり」へ反転する。さらにカメラ自体が動いている(パン/ズーム=
+        グローバル移動)場合は全面を「動きあり」とする: グローバル移動中は
+        各画素の内容が少しずつ変わるため、静止扱いの凍結を一切使わない
+        (スローパンで背景がシーン開始時の色のまま固着するのを防ぐ)。
+        """
         if self._prev_gray is None or self._prev_gray.shape != gray.shape:
             # 初回フレームは全面「動きあり」扱いで安定化をスキップする
+            self._acc = None
             return np.ones(gray.shape, dtype=bool)
         diff = np.abs(gray - self._prev_gray)
         soft = cv2.blur(diff, (3, 3))
-        return soft > _MOTION_DIFF
+        if self._acc is None or self._acc.shape != gray.shape:
+            self._acc = soft.copy()
+        else:
+            self._acc = np.maximum(soft, self._acc * _MOTION_ACC_DECAY)
+        motion = self._acc > _MOTION_ACC_MAX
+        # カメラのグローバル移動: フェーズ相関でサブピクセルのシフトを
+        # 推定する(決定論的)。静止+ノイズでは±0.05px程度に収まる
+        if self._win is None or self._win.shape != gray.shape:
+            self._win = cv2.createHanningWindow(
+                (gray.shape[1], gray.shape[0]), cv2.CV_32F
+            )
+        (dx, dy), _ = cv2.phaseCorrelate(
+            self._prev_gray.astype(np.float32),
+            gray.astype(np.float32),
+            self._win,
+        )
+        if abs(float(dx)) + abs(float(dy)) > _GLOBAL_MOVE:
+            motion[:] = True
+        return motion
 
-    def _detect_cut(self, hist: np.ndarray) -> bool:
-        """輝度ヒストグラムの全変動(TV距離)でカットを検出する。"""
+    def _detect_cut(self, hist: np.ndarray, hist_c: np.ndarray) -> bool:
+        """カットを検出する。
+
+        輝度ヒストグラムの全変動(TV距離)に加え、色ヒストグラム(4bit/channel)
+        の全変動も見る: 明度分布が似た別シーンのカット(夜→夕方など)を
+        取りこぼすとシーンパレットが次のシーンに持ち越され、1色支配・
+        誤った色の割当が起きる。
+        """
         if self._prev_hist is None:
             self._since_cut = 0
+            self._prev_hist_c = hist_c
             return True  # 初回フレームはカット扱い(パレット構築)
         tv = 0.5 * float(np.abs(hist - self._prev_hist).sum())
-        cut = tv > float(self._p["cut_threshold"]) and self._since_cut >= _CUT_COOLDOWN
+        tv_c = 0.5 * float(np.abs(hist_c - self._prev_hist_c).sum())
+        self._prev_hist_c = hist_c
+        cut = (
+            tv > float(self._p["cut_threshold"]) or tv_c > _CUT_TV_RGB
+        ) and self._since_cut >= _CUT_COOLDOWN
         self._since_cut = 0 if cut else self._since_cut + 1
         return cut
 
@@ -267,6 +348,8 @@ class PixelArtProcessor:
         """
         flat = cv2.cvtColor(med, cv2.COLOR_RGB2Lab).astype(np.float32).reshape(-1, 3)
         k = int(np.clip(round(self._p["palette_max"]), 4, 64))
+        # ※眉・口などの領域内の細線は④の「領域内の線画」ルールで輪郭化
+        # するため、分割クラスタ数は palette_max のままでよい
 
         # a) 初期中心: L>>4, a>>4, b>>4 の16段ビン頻度から上位を取る。
         #    ビンの平均色はbincountで一括計算し(ノイズ時の数千ビンを
@@ -312,6 +395,22 @@ class PixelArtProcessor:
                     labels1d, weights=flat[:, ch], minlength=len(cen)
                 )
                 cen[:, ch] = ssum / np.maximum(cnts, 1.0)
+        # 2画素未満のクラスタ(ノイズ)は最寄りの存続クラスタへ再割当し、
+        # 連結成分計算の呼び出し数を抑える。min_region_px 未満の小クラスタ
+        # も同様に色の近い存続クラスタへ割り直す(空間的に離れていても
+        # 色が近い=同素材の断片なので、領域吸収と同じ結果になる)
+        cnts = np.bincount(labels1d, minlength=len(cen))
+        min_area = max(2, int(round(self._p["min_region_px"])))
+        if (cnts < min_area).any():
+            keep = cnts >= min_area
+            cen_keep = cen[keep]
+            c2k = (cen_keep**2).sum(axis=1)
+            d2k = x2[:, np.newaxis] - 2.0 * (flat @ cen_keep.T) + c2k[np.newaxis, :]
+            new_lab = d2k.argmin(axis=1)
+            remap = np.full(len(cen), -1, dtype=np.int64)
+            remap[keep] = np.arange(len(cen_keep))
+            labels1d = remap[new_lab]
+            cen = cen_keep
         labels = labels1d.reshape(h, w)
 
         # b) 連結成分: ラベルごとにconnectedComponents(統計一括取得)
@@ -357,6 +456,12 @@ class PixelArtProcessor:
         struct_flag |= (
             (area_arr <= np.maximum(perim, 1.0)) & (comp_gray < 150.0) & contrast
         )
+        # 太めの暗い線画(眉など): グリッドで2〜4px幅になるため上記の
+        # 「細い」条件に掛からない。小さく(≤30px)暗く周囲より明確に暗い
+        # 成分は線画として輪郭色で描く(中間色の濁った塗りになるのを防ぐ)
+        struct_flag |= (
+            (area_arr <= 30.0) & (comp_gray < 150.0) & contrast
+        )
         struct_mask = struct_flag[comp_id]
 
         # d) 孤立小領域の吸収(小さい順・構造は保護)。
@@ -398,6 +503,72 @@ class PixelArtProcessor:
             comp_id = mapping[comp_id].astype(np.int32)
             alive = np.zeros(n_comp, dtype=bool)
             alive[np.unique(comp_id)] = True
+
+        # d2) アンチエイリアス帯の整理: 縮小で境界に生じる中間色の細い
+        #     ストリップを処理する。2つの領域に挟まれた細い領域
+        #     (面積≤周長×1.5)について:
+        #     - 両隣りより明確に暗い(≥10) → 元の線画=輪郭ラベルにする
+        #     - 色が両隣りの間(明/暗の混色=AA) → 接触の大きい隣へ吸収
+        #       (濁った中間色の帯が塗りとして残るのを防ぐ)
+        #     ※それ以外の色の細い領域(明るい細線など)はそのまま残す
+        for _ in range(2):
+            contact = self._adjacency(comp_id, h, w, n_comp)
+            ids = comp_id.ravel()
+            counts = np.bincount(ids, minlength=n_comp).astype(np.float64)
+            safe_counts = np.maximum(counts, 1.0)
+            comp_gray = (
+                np.bincount(ids, weights=gray.ravel(), minlength=n_comp)
+                / safe_counts
+            )
+            changed = False
+            for (a, b), n in contact.items():
+                for x, y in ((a, b), (b, a)):
+                    if not (alive[x] and alive[y]):
+                        continue
+                    if counts[x] > n * 1.5:
+                        continue  # 細くない(面積が境界長の1.5倍超)
+                    # xの隣接領域を集める(xを除く)
+                    nb = [
+                        (m2, o)
+                        for (p, q), m3 in contact.items()
+                        for p2, q2 in ((p, q), (q, p))
+                        if p2 == x and q2 != x
+                        for m2 in (m3,)
+                        for o in (q2,)
+                        if alive[o]
+                    ]
+                    if len(nb) < 2:
+                        continue
+                    nb.sort(reverse=True)
+                    (n1, o1), (n2, o2) = nb[0], nb[1]
+                    gx = comp_gray[x]
+                    g1, g2 = comp_gray[o1], comp_gray[o2]
+                    hi, lo = max(g1, g2), min(g1, g2)
+                    if gx < lo - 10.0:
+                        # 元の線画: 輪郭ラベルへ
+                        struct_flag[x] = True
+                        alive[x] = False
+                        changed = True
+                        break
+                    if lo < gx < hi:
+                        # AA混色の帯: 接触の大きい隣へ吸収
+                        mapping2 = np.arange(n_comp, dtype=np.int64)
+                        mapping2[x] = o1
+                        for _i in range(8):
+                            nxt = mapping2[mapping2]
+                            if (nxt == mapping2).all():
+                                break
+                            mapping2 = nxt
+                        comp_id = mapping2[comp_id].astype(np.int32)
+                        alive[x] = False
+                        changed = True
+                        break
+                if changed:
+                    break
+            if not changed:
+                break
+        alive = alive & ~struct_flag
+        alive[np.unique(comp_id)] = True
 
         # e) 隣接類似色の統合(素材のまとまり)。パス毎に一括リマップ
         merge_tol2 = float(self._p["merge_tol"]) ** 2
@@ -529,11 +700,13 @@ class PixelArtProcessor:
         region_l: np.ndarray,
         n_regions: int,
         struct_mask: np.ndarray,
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, np.ndarray]:
         """領域ごとの代表色でベタ塗りし、影・ハイライトの硬い段差を付ける。
 
         陰影の閾値は領域内輝度分布の平均とstdから決める(決定論的・O(N))。
         平坦な領域(std < _SHADE_STD_MIN)はベタのまま陰影を付けない。
+        戻り値は (塗り画像, 領域別の代表色) のタプル。代表色は⑤の
+        スティッキー割当(前フレームと同じ領域色の維持)に使う。
         """
         h, w = labels.shape
         ids = labels.ravel()
@@ -594,7 +767,7 @@ class PixelArtProcessor:
 
         # 輪郭構造(目・口など)は統一暗色で描く
         out[struct_mask] = OUTLINE_RGB
-        return out
+        return out, base_u8
 
     # ------------------------------------------------------------------
     # ④ 輪郭描画
@@ -642,18 +815,17 @@ class PixelArtProcessor:
             diff &= ~(a_s | b_s)
             if not diff.any():
                 continue
-            # 境界ペアごとの平均輝度をbincountで一括計算
-            pk = (a_lab.astype(np.int64) * n + b_lab)[diff]
-            cnts = np.bincount(pk, minlength=n * n).astype(np.float64)
-            sums = np.bincount(
-                pk, weights=((a_g + b_g) * 0.5)[diff], minlength=n * n
-            )
-            bmean = sums / np.maximum(cnts, 1.0)
-            # ペアの境界帯が両側の塗りの中央値より明確に暗い=線画
+            # 境界帯の「線画」: 境界画素の輝度が両側の塗りの中央値より
+            # 明確に暗い=線画の帯。ペア全体の平均は部分的な線画を希釈して
+            # 欠落させるため使わず、画素単位で判定する。単発のAA混色は
+            # 8近傍にもう1つ暗い帯がある場合だけ採用する(連続ラン要件)
             rmin = np.minimum(rmed[a_lab], rmed[b_lab])
-            pair_line = bmean[pk] < (rmin[diff] - _PAIRLINE_DL)
-            pair_line_full = np.zeros(diff.shape, dtype=bool)
-            pair_line_full[diff] = pair_line
+            band = ((a_g + b_g) * 0.5) < (rmin - _PAIRLINE_DL)
+            band &= diff
+            if band.any():
+                band_line = band & (self._nb8_count(band) >= 1)
+            else:
+                band_line = band
             lo_l = np.minimum(a_l, b_l)
             hi_l = np.maximum(a_l, b_l)
             dark_ok = (
@@ -674,10 +846,10 @@ class PixelArtProcessor:
             draw_a = dark_ok & dark_left
             draw_b = dark_ok & ~dark_left
             no_sil = ~dark_ok
-            base_a = pair_line_full & dark_left
-            base_b = pair_line_full & ~dark_left
-            choose_a = draw_a | base_a | (no_sil & ~pair_line_full & (only_a | (both & px_dark_left)))
-            choose_b = draw_b | base_b | (no_sil & ~pair_line_full & (only_b | (both & ~px_dark_left)))
+            base_a = band_line & dark_left
+            base_b = band_line & ~dark_left
+            choose_a = draw_a | base_a | (no_sil & ~band_line & (only_a | (both & px_dark_left)))
+            choose_b = draw_b | base_b | (no_sil & ~band_line & (only_b | (both & ~px_dark_left)))
             choose_a &= diff
             choose_b &= diff
             if axis == 1:
@@ -692,15 +864,23 @@ class PixelArtProcessor:
         # アンチエイリアス混色は散点として現れる。散点は塗りを濁すだけの
         # ノイズなので落とす(構造=目・口など意図的なドットは保護)
         boundary = mask & ~struct_mask
-        nb8 = np.zeros((h, w), dtype=np.uint8)
-        bm = boundary.astype(np.uint8)
-        for dy in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                if dy == 0 and dx == 0:
-                    continue
-                nb8 += np.roll(np.roll(bm, dy, 0), dx, 1)
-        mask = struct_mask | (boundary & (nb8 >= 1))
+        mask = struct_mask | (boundary & (self._nb8_count(boundary) >= 1))
 
+        # 領域内の線画(口・眉・皺など): これらは領域境界を作らないので
+        # 境界ルールでは描けない。「輝度が局所平均より明確に暗く、かつ
+        # 暗部の連続ランが水平・垂直の短い方で≤4px(=線であって広い影では
+        # ない)」画素を輪郭色にする。広い影・グラデの段差はランが窓を
+        # 超えて続くため対象外。※dip値は平滑化しない(平滑は2行幅の
+        # 細線のdipを希釈して検出できなくなる)
+        lm = cv2.blur(gray, (5, 5))
+        dark = gray < (lm - _LINE_DIP_DL)
+        if dark.any():
+            hrun = 1 + _side_run(dark, 0, 1) + _side_run(dark, 0, -1)
+            vrun = 1 + _side_run(dark, 1, 0) + _side_run(dark, -1, 0)
+            thin = np.minimum(hrun, vrun) <= _LINE_THIN_RUN
+            inner_line = dark & thin & (gray < (rmed[labels] - _DIP_DL))
+            if inner_line.any():
+                mask |= inner_line & (self._nb8_count(inner_line) >= 1)
         # 途切れ補完: 左右(上下)が輪郭で挟まれ、両側と異なる領域の画素
         lab = labels
         m = mask
@@ -739,49 +919,42 @@ class PixelArtProcessor:
         return out
 
     @staticmethod
-    def _thin_lines(mask: np.ndarray) -> np.ndarray:
-        """2ドット幅の暗線構造を1ドット幅へ細線化する(Zhang-Suen)。
+    def _nb8_count(mask: np.ndarray) -> np.ndarray:
+        """8近傍の輪郭(または任意マスク)の数を数える(cv2.boxFilter 1発)。"""
+        f = mask.astype(np.float32)
+        nb = cv2.boxFilter(f, -1, (3, 3), normalize=True, borderType=cv2.BORDER_CONSTANT)
+        return nb * 9.0 - f
 
-        構造(目・口・髪の線)は元の線幅が2ドットでも出力は1ドット幅に
-        揃える(仕様: 線幅は必ず1ドット)。連結性は保たれる。
+    @staticmethod
+    def _thin_lines(mask: np.ndarray) -> np.ndarray:
+        """幅2の帯を1ドット幅へ折りたたむ(方向を保ったまま)。
+
+        仕様(線幅は必ず1ドット)のため、帯は走行方向に沿って片側を消す:
+        - 水平に続く帯の下側メンバ(上にメンバ・上2つ前は空・下は空・
+          左右いずれかにメンバ)を消す
+        - 垂直に続く帯の右側メンバ(左にメンバ・左2つ前は空・右は空・
+          上下いずれかにメンバ)を消す
+        屈曲・交点は直交方向にメンバがあるため保護され、1ドット幅の線・
+        小さな塊も点まで消えない。
         """
-        img = mask.copy()
-        changed = True
-        while changed:
-            changed = False
-            for step in (0, 1):
-                deletions: list[tuple[int, int]] = []
-                ys, xs = np.nonzero(img)
-                for y, x in zip(ys.tolist(), xs.tolist()):
-                    p2 = int(img[y - 1, x]) if y > 0 else 0
-                    p3 = int(img[y - 1, x + 1]) if y > 0 and x + 1 < img.shape[1] else 0
-                    p4 = int(img[y, x + 1]) if x + 1 < img.shape[1] else 0
-                    p5 = int(img[y + 1, x + 1]) if y + 1 < img.shape[0] and x + 1 < img.shape[1] else 0
-                    p6 = int(img[y + 1, x]) if y + 1 < img.shape[0] else 0
-                    p7 = int(img[y + 1, x - 1]) if y + 1 < img.shape[0] and x > 0 else 0
-                    p8 = int(img[y, x - 1]) if x > 0 else 0
-                    p9 = int(img[y - 1, x - 1]) if y > 0 and x > 0 else 0
-                    b = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9
-                    if not (2 <= b <= 6):
-                        continue
-                    seq = [p2, p3, p4, p5, p6, p7, p8, p9, p2]
-                    transitions = sum(
-                        1 for i in range(8) if seq[i] == 0 and seq[i + 1] == 1
-                    )
-                    if transitions != 1:
-                        continue
-                    if step == 0:
-                        if p2 * p4 * p6 != 0 or p4 * p6 * p8 != 0:
-                            continue
-                    else:
-                        if p2 * p4 * p8 != 0 or p2 * p6 * p8 != 0:
-                            continue
-                    deletions.append((y, x))
-                if deletions:
-                    changed = True
-                    for y, x in deletions:
-                        img[y, x] = False
-        return img
+        m = mask.copy()
+        # 水平帯の下側メンバ
+        kill_lower = (
+            m
+            & _shift(m, -1, 0)
+            & ~_shift(m, -2, 0)
+            & ~_shift(m, 1, 0)
+            & (_shift(m, 0, -1) | _shift(m, 0, 1))
+        )
+        # 垂直帯の右側メンバ
+        kill_right = (
+            m
+            & _shift(m, 0, -1)
+            & ~_shift(m, 0, -2)
+            & ~_shift(m, 0, 1)
+            & (_shift(m, -1, 0) | _shift(m, 1, 0))
+        )
+        return m & ~(kill_lower | kill_right)
 
     # ------------------------------------------------------------------
     # ⑤ シーンパレット
@@ -804,13 +977,18 @@ class PixelArtProcessor:
         uniq, inv, cnt = np.unique(keys, return_inverse=True, return_counts=True)
         order = np.argsort(-cnt)
         pal: list[np.ndarray] = []
-        min_d2 = 32.0**2  # 代表色同士の最小距離(RGB)
-        for bi in order:
+        # 選抜距離を段階緩和: 色数が予算に満たない場合は距離制限を緩めて
+        # 残りの頻出色も採用する(重要な色が近傍色へ潰されるのを防ぐ)
+        for min_d in (32.0, 24.0, 16.0, 0.0):
             if len(pal) >= k:
                 break
-            c = colors[inv == bi].mean(axis=0)
-            if all(float(((c - p) ** 2).sum()) >= min_d2 for p in pal):
-                pal.append(c)
+            min_d2 = min_d**2
+            for bi in order:
+                if len(pal) >= k:
+                    break
+                c = colors[inv == bi].mean(axis=0)
+                if all(float(((c - p) ** 2).sum()) >= min_d2 for p in pal):
+                    pal.append(c)
         if not pal:
             pal = [colors.mean(axis=0)]
         self._pal_rgb = np.clip(np.round(np.stack(pal)), 0, 255)
@@ -820,11 +998,23 @@ class PixelArtProcessor:
         self._pal_lab = lab_u8
         self._pal_use = np.zeros(len(pal), dtype=np.int64)
 
-    def _apply_palette(self, out: np.ndarray, scene_cut: bool) -> np.ndarray:
+    def _apply_palette(
+        self,
+        out: np.ndarray,
+        scene_cut: bool,
+        labels: np.ndarray,
+        base_rgb: np.ndarray,
+    ) -> np.ndarray:
         """シーンパレット内の最近傍色へ割当て、新規色を時間的に吸収する。
 
         塗り色は高々数十種類なので、距離計算はユニーク色に対してのみ
         行い、画素への割当はインデックス参照で行う。
+
+        さらに**領域単位のスティッキー割当**を行う: 前フレームと空間的
+        オーバーラップする領域で、前フレームの最終色に近い塗り(距離
+        _STICKY_TOL以内)は前フレームと同じ色を維持する。動く被写体の
+        塗り平均がノイズで揺れてパレットの異なる2色に交互に割当てられ、
+        塗り内に模様(明滅)が見えるのを防ぐ。
         """
         h, w = out.shape[:2]
         outline = (out == OUTLINE_RGB).all(axis=-1)
@@ -852,16 +1042,56 @@ class PixelArtProcessor:
         mind_u = d2u.min(axis=1)
         idx = idx_u[inverse].reshape(h, w)
         mind = mind_u[inverse].reshape(h, w)
-        self._pal_use = np.bincount(  # type: ignore[assignment]
-            idx.ravel(), minlength=len(pal_lab)
-        )
+        cur_use = np.bincount(idx.ravel(), minlength=len(pal_lab)).astype(np.float64)
+        if self._pal_use is not None and len(self._pal_use) == len(cur_use):  # type: ignore[index]
+            # 使用数はEMAで追跡する(瞬間の使用数で頻用色を誤退役させない)
+            self._pal_use = 0.6 * self._pal_use + 0.4 * cur_use  # type: ignore[index]
+        else:
+            self._pal_use = cur_use  # type: ignore[assignment]
 
         result = out.copy()
         fill = ~outline
+        n_cur = int(labels.max()) + 1
         flat_res = result.reshape(-1, 3)
         flat_res[fill.ravel()] = np.clip(
             np.round(self._pal_rgb[idx.ravel()[fill.ravel()]]), 0, 255  # type: ignore[index]
         ).astype(np.uint8)
+
+        # --- 領域単位のスティッキー割当 ---
+        prev_labels = self._prev_labels
+        prev_final = self._prev_final
+        # 今回の領域ごとの多数決パレット色(スティッキー保存は必ず
+        # パレット色にする: 平均色を書くと塗り内に中間色が増え模様になる)
+        majority = np.bincount(
+            labels.ravel().astype(np.int64) * len(pal_lab) + idx.ravel(),
+            minlength=n_cur * len(pal_lab),
+        ).reshape(n_cur, len(pal_lab)).argmax(axis=1)
+        reg_snap = np.clip(
+            np.round(self._pal_rgb[majority]), 0, 255  # type: ignore[index]
+        ).astype(np.uint8)
+        if (not scene_cut) and prev_labels is not None and prev_final is not None and (
+            prev_labels.shape == labels.shape
+        ):
+            n_prev = int(prev_labels.max()) + 1
+            pk = labels.astype(np.int64) * n_prev + prev_labels
+            overlap = np.bincount(
+                pk.ravel(), minlength=n_cur * n_prev
+            ).reshape(n_cur, n_prev)
+            match = overlap.argmax(axis=1)
+            area = overlap[np.arange(n_cur), match]
+            ok = area > 0
+            # 前フレームの最終色と今回の塗り平均が近い領域は色を維持
+            d2 = np.full(n_cur, np.inf)
+            pf = prev_final[match]  # (n_cur, 3)
+            d2[ok] = ((base_rgb[ok].astype(np.float64) - pf[ok].astype(np.float64)) ** 2).sum(axis=1)
+            sticky = ok & (d2 < _STICKY_TOL * _STICKY_TOL)
+            if sticky.any():
+                sticky_pix = sticky[labels] & fill
+                result[sticky_pix] = pf[labels][sticky_pix]
+
+        # 領域別の最終色(多数決パレット色)を保存(次フレームの判定用)
+        self._prev_labels = labels
+        self._prev_final = reg_snap
 
         # 新規色の吸収: パレットから遠い色がnovel_framesフレーム連続で
         # 出現した場所の支配色をパレットへ追加する
@@ -883,8 +1113,15 @@ class PixelArtProcessor:
         return result
 
     @staticmethod
-    def _novel_candidate(out: np.ndarray, cand: np.ndarray) -> np.ndarray | None:
-        """新規色候補のうち最大面積のもの(既存パレットと十分離れている色)。"""
+    def _novel_candidate(
+        out: np.ndarray, cand: np.ndarray
+    ) -> np.ndarray | None:
+        """新規色候補のうち最大面積のもの。
+
+        吸収は「その場所に新しい素材が現れた」ことの証拠が要る: 最小面積
+        に加え、その色が斑でなく連続した塊(最大連結成分)であることを要求
+        する(散発的なノイズ色・模様をパレットに入れて塗りを汚すのを防ぐ)。
+        """
         colors = out[cand]
         keys = (
             (colors[..., 0].astype(np.int32) >> 4) * 256
@@ -898,6 +1135,19 @@ class PixelArtProcessor:
                 return None
             key = int(uniq[ki])
             c = colors[inv == ki].mean(axis=0)
+            # 連結性の確認: この色の画素の最大連結成分が十分な面積
+            cm = (
+                (np.abs(out.astype(np.int16) - np.clip(np.round(c), 0, 255).astype(np.int16)).max(axis=-1) <= 4)
+                & cand
+            )
+            n, _ = cv2.connectedComponents(cm.astype(np.uint8), connectivity=4)
+            if n <= 1:
+                continue
+            sizes = np.bincount(
+                cv2.connectedComponents(cm.astype(np.uint8), connectivity=4)[1].ravel()
+            )[1:]
+            if int(sizes.max()) < _NOVEL_MIN_CC:
+                continue
             return c
         return None
 

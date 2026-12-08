@@ -70,6 +70,11 @@ try:
     from cui_player.palette import PALETTE_RGB, quantize
     from cui_player.pixelart import DEFAULT_PARAMS, PixelArtProcessor
     from cui_player.renderer import ANSIRenderer
+    from cui_player.evaluate import (
+        evaluate_frame,
+        format_report,
+        save_comparison_pngs,
+    )
     from cui_player.youtube import download_video, resolve_av_urls
 except ImportError:
     traceback.print_exc()
@@ -200,6 +205,7 @@ _DEFAULT_SPEC: dict[str, tuple[str, object]] = {
     "duration": ("float_or_null", (0.1, 86400.0)),
     "out": ("path", None),                   # --compare-frame のPNG出力先
     "compare_frame": ("float_or_null", (0.0, 86400.0)),  # None=通常再生
+    "evaluate_frame": ("float_or_null", (0.0, 86400.0)),  # None=通常再生
     "default_pixelart": ("enum", ("none", "8bit")),
     "default_retro_audio": ("str", None),
 }
@@ -215,6 +221,7 @@ _BUILTIN_DEFAULTS: dict[str, object] = {
     "duration": None,
     "out": ".",
     "compare_frame": None,
+    "evaluate_frame": None,
     "default_pixelart": "8bit",
     "default_retro_audio": "none",
 }
@@ -409,6 +416,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     p.add_argument(
+        "--evaluate-frame",
+        type=float,
+        default=d["evaluate_frame"],
+        metavar="SEC",
+        help=(
+            "検証用: 指定時刻(秒)の元フレームと変換後フレームを比較し、"
+            "評価レポート(ΔE・色収縮・塗り内模様・輪郭カバー率)と"
+            "比較PNG(source / pixelart / side_by_side / outline_overlay /"
+            " missing_lineart)を出力して終了する。"
+            f"既定: {d['evaluate_frame']} (config.json で変更可。null=通常再生)"
+        ),
+    )
+    p.add_argument(
         "--out",
         default=d["out"],
         help=(
@@ -563,6 +583,78 @@ def _run_compare(
     return 0
 
 
+def _run_evaluate(
+    source: str,
+    title: str,
+    target_sec: float,
+    params: dict[str, float],
+    out_dir: str,
+) -> int:
+    """指定時刻の元フレームと変換後フレームを比較し、評価レポートを出す。
+
+    元フレーム(グリッド縮小版)と変換後フレーム(実際の表示色)の差分を
+    定量評価(ΔE・色収縮・塗り内模様・輪郭カバー率)し、比較PNG
+    (source / pixelart / side_by_side / outline_overlay / missing_lineart)
+    を保存する。時間的状態(パレット)を本番同様に温めてから評価する。
+    """
+    cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+    if not cap.isOpened():
+        raise RuntimeError("映像ソースを開けませんでした")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    frame_dur = 1.0 / fps
+    video_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
+    video_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 360
+    max_grid = (int(params.get("grid_w", 160.0)), int(params.get("grid_h", 90.0)))
+    width, height = ANSIRenderer.fit_size(
+        video_w, video_h, max_grid[0], max_grid[1] // 2, max_grid
+    )
+
+    warmup = 2.0
+    start = max(0.0, target_sec - warmup)
+    if start > 0.0:
+        cap.set(cv2.CAP_PROP_POS_MSEC, start * 1000.0)
+
+    proc = PixelArtProcessor(params=params, verbose=True)
+    src: np.ndarray | None = None
+    art: np.ndarray | None = None
+    ts = 0.0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        ts = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+        resized = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        src = rgb
+        art = proc.process(rgb)
+        if ts >= target_sec - frame_dur * 0.5:
+            break
+    cap.release()
+    if src is None or art is None:
+        print("エラー: 指定時刻までフレームを読み込めませんでした", file=sys.stderr)
+        return 1
+
+    os.makedirs(out_dir, exist_ok=True)
+    safe = re.sub(r"[^\w\-]+", "_", title or "video")[:40] or "video"
+    tag = f"{safe}_{target_sec:.1f}s"
+    paths = save_comparison_pngs(src, art, out_dir, tag)
+
+    m = evaluate_frame(src, art)
+    print()
+    print(format_report(m))
+    print()
+    print("比較PNGを保存しました:")
+    for p in paths:
+        print(f"  {p}")
+    st = proc.last_stats
+    print(
+        f"変換統計 @ {ts:.2f}s: "
+        + " ".join(f"{k}={v}" for k, v in st.items()),
+        file=sys.stderr,
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     enable_virtual_terminal()
@@ -622,6 +714,30 @@ def main(argv: list[str] | None = None) -> int:
                     title,
                     max(0.0, args.compare_frame),
                     args.pixelart,
+                    args.pixelart_params,
+                    args.out,
+                )
+
+        # 変換評価モード: 元フレームと変換後フレームを比較して定量評価。
+        # ストリーミングを開けない場合はダウンロードへ自動フォールバック
+        if args.evaluate_frame is not None:
+            try:
+                return _run_evaluate(
+                    source,
+                    title,
+                    max(0.0, args.evaluate_frame),
+                    args.pixelart_params,
+                    args.out,
+                )
+            except RuntimeError:
+                if args.download:
+                    raise
+                print("ストリーミングを開けないため、ダウンロードして評価します...")
+                source, title, total_duration = download_video(url, args.quality)
+                return _run_evaluate(
+                    source,
+                    title,
+                    max(0.0, args.evaluate_frame),
                     args.pixelart_params,
                     args.out,
                 )
