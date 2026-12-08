@@ -140,6 +140,7 @@ class Player:
         verbose: bool = False,
         retro_audio: str = "none",
         retro_presets: dict[str, dict[str, int]] | None = None,
+        pixelart=None,
     ) -> None:
         self.source = source
         self.title = title
@@ -149,6 +150,7 @@ class Player:
         self.total_duration = total_duration
         self.audio_source = audio_source
         self.verbose = verbose
+        self.pixelart = pixelart
         self._retro_audio = retro_audio
         self._retro_presets = retro_presets or self._RETRO_PRESETS
         self._retro_params = self._retro_presets.get(
@@ -238,10 +240,28 @@ class Player:
         if not cap.isOpened():
             raise RuntimeError("映像ソースを開けませんでした")
 
-        fps = self.fps or cap.get(cv2.CAP_PROP_FPS) or 30.0
-        if fps <= 0 or fps != fps:  # 0やNaNへの対策
-            fps = 30.0
-        frame_dur = 1.0 / fps
+        # fps の扱い:
+        #   - 明示指定(--fps / config defaults.fps) → 実際の「描画レート」として機能
+        #   - 未指定 → 動画メタデータのfpsで従来どおり同期
+        #
+        # 同期(A/Vズレ防止)と描画レートは分離する:
+        #   同期は音声クロック(実時間)と動画の CAP_PROP_POS_MSEC で行い、
+        #   映像は常に音声に遅れないよう最新フレームへ追従する。
+        #   fps 明示時は「いつ描画するか」だけを 1/fps 間隔に間引き、
+        #   デコード(grab)は毎ループ回して破棄判定は元動画fps刻みで行う。
+        #   これにより音声は通常速度で流れ、映像は指定fpsでスキップ表示される
+        explicit_fps = self.fps is not None and self.fps > 0
+        video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        if video_fps <= 0 or video_fps != video_fps:
+            video_fps = 30.0
+        video_frame_dur = 1.0 / video_fps
+        # 同期の破棄判定幅は元動画fps刻み(音声に遅れたフレームを捨てる閾値)
+        sync_dur = video_frame_dur
+        # 描画間隔(明示fps)。未指定なら描画間引きなし
+        draw_interval = 1.0 / float(self.fps) if explicit_fps else 0.0
+        # 互換性: 既存コードが frame_dur を参照している箇所のために残す
+        frame_dur = video_frame_dur
+        fps = video_fps
         video_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
         video_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 360
 
@@ -273,13 +293,15 @@ class Player:
         last_term_size: tuple[int, int] = (0, 0)
         render_start_time: float | None = None
         rendered_frames = 0
+        # 描画レート制御用: 最後に実際に描画した壁時刻(明示fpsで間引く)
+        last_draw_wall: float | None = None
         audio_restart_count = 0
         last_audio_restart_time = -10.0
         MAX_AUDIO_RESTARTS = 3
 
         def seek(delta: float) -> None:
             """音声・映像を delta 秒だけシークする。"""
-            nonlocal audio, cap, fallback_base, frame_no, last_elapsed, last_term_size
+            nonlocal audio, cap, fallback_base, frame_no, last_elapsed, last_term_size, last_draw_wall
             total = self.total_duration
             if not total or total <= 0:
                 return
@@ -304,10 +326,15 @@ class Player:
                 audio.stop()
             audio = self._start_audio(new_time)
 
+            # ピクセルアート変換の時間的状態(前フレーム参照)をリセット
+            if self.pixelart is not None:
+                self.pixelart.reset()
+
             fallback_base = time.perf_counter() - new_time
-            frame_no = int(new_time / frame_dur)
+            frame_no = int(new_time / video_frame_dur)
             last_elapsed = new_time
             last_term_size = (0, 0)
+            last_draw_wall = None  # 描画レート制御をシーク後から仕切り直し
             out.write(CLEAR_SCREEN)
             out.flush()
 
@@ -362,6 +389,7 @@ class Player:
                         if audio is not None:
                             audio.set_paused(False)
                         fallback_base += time.perf_counter() - pause_begin  # 停止分を補正
+                        last_draw_wall = None  # 描画レート制御を再開時から仕切り直し
                     else:
                         paused = True
                         pause_begin = time.perf_counter()
@@ -405,16 +433,29 @@ class Player:
                 frame_no += 1
                 pos_msec = cap.get(cv2.CAP_PROP_POS_MSEC)
                 frame_ts = (
-                    (pos_msec / 1000.0) if pos_msec > 0 else (frame_no * frame_dur)
+                    (pos_msec / 1000.0) if pos_msec > 0 else (frame_no * video_frame_dur)
                 )
 
-                # 音声より1フレーム以上遅れていれば、このフレームを捨てる
-                if frame_ts < target_ts - frame_dur:
+                # 音声より1フレーム以上遅れていれば、このフレームを捨てて
+                # 次へ進む(デコードだけして描画しない=音声に遅れない)
+                if frame_ts < target_ts - sync_dur:
                     continue
 
                 # フレームが音声より先なら、追いつくまで待機
                 if frame_ts > target_ts:
                     time.sleep(frame_ts - target_ts)
+
+                # --- 描画レート制御(明示fps) ---
+                # 同期は上で済んだ。ここでは「このフレームを実際に描画するか」を
+                # 指定fps間隔で間引くだけ。最後に描画してから 1/fps 秒経って
+                # いなければ描画せずに continue する(音声はすでに正しく流れている)
+                if draw_interval > 0.0:
+                    wall = time.perf_counter()
+                    if last_draw_wall is not None:
+                        wait = draw_interval - (wall - last_draw_wall)
+                        if wait > 0:
+                            continue
+                    last_draw_wall = wall
 
                 ok, frame = cap.retrieve()
                 if not ok:

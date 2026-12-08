@@ -1,9 +1,34 @@
-﻿{
+{
     "default_retro_audio": "famicom",
     "retro_presets": {
         "none": {"sample_rate": 48000, "channels": 2, "bits": 16},
         "ps2": {"sample_rate": 48000, "channels": 2, "bits": 16},
         "ps1": {"sample_rate": 22050, "channels": 2, "bits": 16},
         "famicom": {"sample_rate": 8000, "channels": 1, "bits": 8}
+    },
+    "defaults": {
+        "fps": 8,
+        "quality": 720,
+        "dither": false,
+        "download": false,
+        "no_audio": false,
+        "verbose": false,
+        "duration": null,
+        "out": ".",
+        "compare_frame": null,
+        "default_pixelart": "8bit",
+        "default_retro_audio": "famicom"
+    },
+    "pixelart": {
+        "grid_w": 160,
+        "grid_h": 90,
+        "palette_max": 24,
+        "merge_tol": 22,
+        "min_region_px": 6,
+        "shadow_luma": 0.55,
+        "shadow_min_area": 10,
+        "highlight_min_area": 60,
+        "cut_threshold": 0.55,
+        "novel_frames": 3
     }
 }

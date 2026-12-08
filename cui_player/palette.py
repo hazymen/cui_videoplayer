@@ -102,7 +102,25 @@ NUM_COLORS = len(PALETTE_RGB)
 # 淡い色・暗い色でも色相を保持するための閾値。
 # Lab a,b 平面での距離(彩度)がこれを超えるピクセルは、中間グレーへの
 # マッピングを抑制し、色相を残した cube 色を優先する。
+# 閾値は輝度依存: 暗い色(Lが低い)ほど低い彩度でもグレーを禁止する。
+# xtermパレットは「暗い彩度色」(暗い暖色の壁・影など)の候補がほぼ
+# 灰色しか持たないため、一律閾値では薄暗い映像の暗い彩度色が
+# 灰色に置き換わってしまう。ドット絵の「影は色相シフト」にならい、
+# 暗い彩度色は最も近い色付きパレットへ寄せる。
 _GRAY_SUPPRESS_CHROM = 8.0
+_GRAY_SUPPRESS_CHROM_DARK = 5.5  # 暗い色(L*≈0)での閾値
+_GRAY_SUPPRESS_DARK_L = 150.0  # このuint8 Lab L以上は通常閾値
+
+
+def _gray_suppress_threshold(lab_l: np.ndarray) -> np.ndarray:
+    """輝度に応じたグレー抑制閾値を返す(明るい色は8.0、暗い色は4.5)。"""
+    frac = np.clip(
+        (_GRAY_SUPPRESS_DARK_L - lab_l) / _GRAY_SUPPRESS_DARK_L, 0.0, 1.0
+    )
+    return (
+        _GRAY_SUPPRESS_CHROM
+        - (_GRAY_SUPPRESS_CHROM - _GRAY_SUPPRESS_CHROM_DARK) * frac
+    )
 
 # 4x4 Bayer マトリクス(順序付きディザリング用)
 _BAYER4 = np.array(
@@ -124,14 +142,22 @@ _LUT_SIZE = 32
 def _apply_gray_suppression(
     dist: np.ndarray, lab: np.ndarray
 ) -> np.ndarray:
-    """Lab 彩度が閾値を超える色に対し、中間グレー(黒を除く)への距離を inf にする。"""
-    gray_mask = (np.hypot(PALETTE_LAB[:, 1], PALETTE_LAB[:, 2]) < 5.0) & (
-        PALETTE_LAB[:, 0] > 10.0
-    )
+    """Lab 彩度が輝度依存閾値を超える色に対し、無彩色(黒・グレー)への距離を inf にする。
+
+    暗い色ほど低彩度でも無彩色を禁止する(薄暗い映像の暗い彩度色が
+    灰色に置き換わるのを防ぐ)。彩度のある暗色は飽和した暗いcube色へ
+    色相シフトしてマッピングされる(ドット絵の「影は色相シフト」技法)。
+    無彩色の暗色は彩度が閾値を下回るため黒・グレー利用は妨げられない。
+    """
+    # 無彩色判定は8.0まで許容する: OpenCVの8bit Labは暗いグレーでも
+    # 丸め誤差で a,b が±5前後の値を持つため、閾値5.0では抑制対象から
+    # 漏れて色相を吸い込んでしまう。cube色の最も低彩度な色相付き候補は
+    # 彩度がこれより十分大きいため誤判定はない
+    gray_mask = np.hypot(PALETTE_LAB[:, 1], PALETTE_LAB[:, 2]) < 8.0
     if not np.any(gray_mask):
         return dist
     chrom = np.hypot(lab[..., 1], lab[..., 2])
-    suppress = chrom > _GRAY_SUPPRESS_CHROM
+    suppress = chrom > _gray_suppress_threshold(lab[..., 0])
     if not np.any(suppress):
         return dist
     dist[..., gray_mask] = np.where(
